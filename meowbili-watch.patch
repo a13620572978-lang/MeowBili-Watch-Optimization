@@ -1,0 +1,675 @@
+diff --git a/MeowBili/InMain/MainView.swift b/MeowBili/InMain/MainView.swift
+index 6646474..13e8a11 100644
+--- a/MeowBili/InMain/MainView.swift
++++ b/MeowBili/InMain/MainView.swift
+@@ -164,7 +164,7 @@ struct MainView: View {
+         @State private var isShowDisableNewVerTip = false
+         @State private var isLoadingNew = false
+         @State private var isFailedToLoad = false
+-        @State private var showedAvidList = [UInt64]()
++        @State private var seenBvids = Set<String>()
+         @State private var freshCount = 0
+         @State private var darockSuggestions = [[String: String]]()
+         @State private var isShowingAudioController = false
+@@ -266,6 +266,12 @@ struct MainView: View {
+                                 if isLoadingNew {
+                                     ProgressView()
+                                         .centerAligned()
++                                } else if isFailedToLoad {
++                                    Button {
++                                        LoadNewVideos()
++                                    } label: {
++                                        Label("Home.more.error", systemImage: "arrow.clockwise")
++                                    }
+                                 }
+                             }
+                         } else if isFailedToLoad {
+@@ -302,7 +308,6 @@ struct MainView: View {
+             }
+             .navigationTitle("Home")
+             .refreshable {
+-                videos.removeAll()
+                 LoadNewVideos(clearWhenFinish: true)
+             }
+             .onAppear {
+@@ -349,51 +354,85 @@ struct MainView: View {
+         }
+         
+         func LoadNewVideos(clearWhenFinish: Bool = false) {
++            guard !isLoadingNew else { return }
+             isLoadingNew = true
+             isFailedToLoad = false
+             let headers: HTTPHeaders = [
+                 "cookie": "SESSDATA=\(sessdata)",
+                 "User-Agent": "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+             ]
+-            var lastShowlist = "&last_showlist="
+-            for avid in showedAvidList {
+-                lastShowlist += "av_\(avid)"
+-            }
+-            if lastShowlist == "&last_showlist=" {
+-                lastShowlist = ""
++
++            func fail(showNetworkFix: Bool = false) {
++                isLoadingNew = false
++                isFailedToLoad = true
++                if showNetworkFix && isShowNetworkFixing {
++                    isNetworkFixPresented = true
++                }
+             }
+-            biliWbiSign(paramEncoded: "y_num=5&fresh_type=3&feed_version=V_FAVOR_WATCH_LATER&fresh_idx_1h=\(freshCount)&fetch_row=1&fresh_idx=\(freshCount)&brush=4&homepage_ver=1&ps=20&last_y_num=5&screen=2353-686&seo_info=\(lastShowlist)".base64Encoded()) { signed in
+-                if let signed {
+-                    requestJSON("https://api.bilibili.com/x/web-interface/wbi/index/top/feed/rcmd?\(signed)", headers: headers) { respJson, isSuccess in
+-                        if isSuccess {
+-                            if !CheckBApiError(from: respJson) { return }
+-                            let datas = respJson["data"]["item"]
+-                            if clearWhenFinish {
+-                                videos = [[String: String]]()
+-                            }
+-                            for videoInfo in datas {
+-                                // Bilibili inserts ADVERTISEMENTS here dirtctly. Ads don't have bvid, filter them
+-                                if videoInfo.1["bvid"].string ?? "E" != "" {
+-                                    videos.append(["Pic": videoInfo.1["pic"].string ?? "E", "Title": videoInfo.1["title"].string ?? "[加载失败]", "BV": videoInfo.1["bvid"].string ?? "E", "UP": videoInfo.1["owner"]["name"].string ?? "[加载失败]", "View": String(videoInfo.1["stat"]["view"].int ?? -1), "Danmaku": String(videoInfo.1["stat"]["danmaku"].int ?? -1)])
+-                                    showedAvidList.append(bv2av(bvid: videoInfo.1["bvid"].string ?? "BV1PP41137Px"))
++
++            // The history set lives for the home view's lifetime, including pull-to-refresh.
++            // Do not send an ever-growing last_showlist; client-side dedup is authoritative.
++            func attempt(remaining: Int) {
++                let parameters = [
++                    "y_num": "5", "fresh_type": "3",
++                    "feed_version": "V_FAVOR_WATCH_LATER",
++                    "fresh_idx_1h": String(freshCount),
++                    "fetch_row": "1", "fresh_idx": String(freshCount),
++                    "brush": "4", "homepage_ver": "1", "ps": "20",
++                    "last_y_num": "5", "screen": "2353-686", "seo_info": ""
++                ]
++                biliWbiSign(parameters: parameters) { signed in
++                    DispatchQueue.main.async {
++                        guard let signed else {
++                            fail(showNetworkFix: true)
++                            return
++                        }
++                        requestJSON("https://api.bilibili.com/x/web-interface/wbi/index/top/feed/rcmd?\(signed)", headers: headers) { respJson, isSuccess in
++                            DispatchQueue.main.async {
++                                guard isSuccess else {
++                                    fail(showNetworkFix: true)
++                                    return
+                                 }
+-                            }
+-                            isLoadingNew = false
+-                            freshCount++
+-                        } else {
+-                            isFailedToLoad = true
+-                            if isShowNetworkFixing {
+-                                isNetworkFixPresented = true
++                                guard CheckBApiError(from: respJson) else {
++                                    fail()
++                                    return
++                                }
++                                freshCount += 1
++                                var newVideos = [[String: String]]()
++                                for (_, videoInfo) in respJson["data"]["item"] {
++                                    guard let bvid = videoInfo["bvid"].string,
++                                          bvid.hasPrefix("BV"), bvid.count == 12,
++                                          videoInfo["goto"].string.map({ $0 == "av" }) ?? true,
++                                          seenBvids.insert(bvid).inserted else { continue }
++                                    newVideos.append([
++                                        "Pic": videoInfo["pic"].string ?? "",
++                                        "Title": videoInfo["title"].string ?? "[加载失败]",
++                                        "BV": bvid,
++                                        "UP": videoInfo["owner"]["name"].string ?? "[加载失败]",
++                                        "View": String(videoInfo["stat"]["view"].int ?? -1),
++                                        "Danmaku": String(videoInfo["stat"]["danmaku"].int ?? -1)
++                                    ])
++                                }
++                                if newVideos.isEmpty {
++                                    if remaining > 0 {
++                                        attempt(remaining: remaining - 1)
++                                    } else {
++                                        fail()
++                                    }
++                                    return
++                                }
++                                if clearWhenFinish {
++                                    videos = newVideos
++                                } else {
++                                    videos.append(contentsOf: newVideos)
++                                }
++                                isLoadingNew = false
+                             }
+                         }
+                     }
+-                } else {
+-                    isFailedToLoad = true
+-                    if isShowNetworkFixing {
+-                        isNetworkFixPresented = true
+-                    }
+                 }
+             }
++            attempt(remaining: 2)
+         }
+         func LoadDarockSuggestions() {
+             requestAPI("/bili/sgsfrmdrk") { respStr, isSuccess in
+diff --git a/MeowBili/Video/VideoPlayerView.swift b/MeowBili/Video/VideoPlayerView.swift
+index a010321..edce2a4 100644
+--- a/MeowBili/Video/VideoPlayerView.swift
++++ b/MeowBili/Video/VideoPlayerView.swift
+@@ -17,6 +17,7 @@
+ //===----------------------------------------------------------------------===//
+ 
+ import AVKit
++import Foundation
+ import SwiftUI
+ import Dynamic
+ import Combine
+@@ -75,8 +76,20 @@ struct VideoPlayerView: View {
+     @State private var isPlaybackErrorPresented = false
+     @State private var isFinishedInit = false
+     @State private var willBeginFullScreenPresentation = false
++    #if os(watchOS)
++    @State private var watchDanmakus = [WatchDanmakuEntry]()
++    @State private var watchDanmakuRequestID = UUID()
++    @State private var watchDanmakuFocus = 0
++    @State private var watchDanmakuSegments = [Int: [WatchDanmakuEntry]]()
++    @State private var watchDanmakuInFlight = Set<Int>()
++    @State private var watchDanmakuRetryAfter = [Int: Date]()
++    @State private var watchDanmakuFallback: [WatchDanmakuEntry]?
++    @State private var watchDanmakuFallbackInFlight = false
++    @State private var watchDanmakuFallbackRetry = Date.distantPast
++    #else
+     @State private var showDanmakus = [[String: String]]()
+     @State private var danmakuOffset: CGFloat = 0
++    #endif
+     @State private var didEnterGoodVideo = false
+     var body: some View {
+         Group {
+@@ -160,33 +173,15 @@ struct VideoPlayerView: View {
+                         }
+                     })
+                     .overlay {
+-                        ZStack {
+-                            if isDanmakuEnabled {
+-                                VStack {
+-                                    ForEach(0...3, id: \.self) { i in
+-                                        ZStack {
+-                                            ForEach(0..<showDanmakus.count, id: \.self) { j in
+-                                                if j % 4 == i {
+-                                                    if showDanmakus[j]["Type"]! == "1" || showDanmakus[j]["Type"]! == "2" || showDanmakus[j]["Type"]! == "3" {
+-                                                        if Double(showDanmakus[j]["Appear"]!)! < player.currentTime().seconds + 10 && Double(showDanmakus[j]["Appear"]!)! + 10 > player.currentTime().seconds {
+-                                                            Text(showDanmakus[j]["Text"]!)
+-                                                                .font(.system(size: 12))
+-                                                                .foregroundColor(Color(hex: Int(showDanmakus[j]["Color"]!)!))
+-                                                                .frame(maxWidth: .infinity)
+-                                                                .offset(x: Double(showDanmakus[j]["Appear"]!)! * 50)
+-                                                        }
+-                                                    }
+-                                                }
+-                                            }
+-                                        }
+-                                    }
+-                                    Spacer()
+-                                }
+-                                .allowsHitTesting(false)
+-                                .offset(x: WKInterfaceDevice.current().screenBounds.width / 2)
+-                                .offset(x: -danmakuOffset)
+-                                .animation(.smooth, value: danmakuOffset)
+-                            }
++                        if isDanmakuEnabled && isShowNormalDanmaku && !watchDanmakus.isEmpty {
++                            WatchDanmakuCanvas(
++                                entries: watchDanmakus,
++                                player: player,
++                                observedTime: currentTime,
++                                isPlaying: cachedPlayerTimeControlStatus == .playing
++                            )
++                            .allowsHitTesting(false)
++                            .accessibilityHidden(true)
+                         }
+                     }
+                     .rotationEffect(.degrees(isFullScreen ? (WKInterfaceDevice.current().wristLocation == .left ? 90 : -90) : 0))
+@@ -415,14 +410,21 @@ struct VideoPlayerView: View {
+             player.play()
+             player.seek(to: CMTime(seconds: UserDefaults.standard.double(forKey: "\(videoBvid)\(videoCID)PlayTime"), preferredTimescale: 1))
+             
++            #if os(watchOS)
++            watchDanmakus.removeAll()
++            #else
+             showDanmakus.removeAll()
+             danmakuOffset = 0
++            #endif
+             UpdateDanmaku()
+         }
+         .onReceive(player.periodicTimePublisher()) { time in
+-            danmakuOffset = time.seconds * 50
++            guard time.seconds.isFinite else { return }
+             #if !os(watchOS)
++            danmakuOffset = time.seconds * 50
+             currentPlayTime = time.seconds
++            #else
++            loadWatchDanmaku(near: time.seconds)
+             #endif
+             currentTime = time.seconds
+         }
+@@ -444,6 +446,19 @@ struct VideoPlayerView: View {
+     @_optimize(speed)
+     @inline(__always)
+     func UpdateDanmaku() {
++        #if os(watchOS)
++        watchDanmakuRequestID = UUID()
++        watchDanmakuFocus = 0
++        watchDanmakus = []
++        watchDanmakuSegments = [:]
++        watchDanmakuInFlight = []
++        watchDanmakuRetryAfter = [:]
++        watchDanmakuFallback = nil
++        watchDanmakuFallbackInFlight = false
++        watchDanmakuFallbackRetry = .distantPast
++        let resume = UserDefaults.standard.double(forKey: "\(videoBvid)\(videoCID)PlayTime")
++        loadWatchDanmaku(near: resume)
++        #else
+         AF.request("https://api.bilibili.com/x/v1/dm/list.so?oid=\(videoCID)").response { response in
+             if let respData = response.data, let danmakus = String(data: respData, encoding: .utf8) {
+                 if danmakus.contains("<d p=\"") {
+@@ -500,7 +515,6 @@ struct VideoPlayerView: View {
+                             { () -> UnsafeMutablePointer<Int?> in if type == "5" { &&previousTopDanmakuIndex } else { &&previousBottomDanmakuIndex } }().pointee = i
+                         }
+                     }
+-#if !os(watchOS)
+                     if showDanmakus.count > 500 {
+                         for _ in 1...5000 {
+                             if showDanmakus.count <= 500 {
+@@ -509,19 +523,112 @@ struct VideoPlayerView: View {
+                             showDanmakus.remove(at: Int.random(in: 0..<showDanmakus.count))
+                         }
+                     }
+-#else
+-                    // Less danmakus for watch
+-                    if showDanmakus.count > 200 {
+-                        while showDanmakus.count > 200 {
+-                            showDanmakus.remove(at: Int.random(in: 0..<showDanmakus.count))
+-                        }
+-                    }
+-#endif
++
+                 }
+             }
+         }
++        #endif
+     }
+     
++    #if os(watchOS)
++    private func loadWatchDanmaku(near time: Double) {
++        guard isDanmakuEnabled, isShowNormalDanmaku,
++              time.isFinite, time >= 0, time < 604800 else { return }
++        let segment = Int(time / 360) + 1
++        if watchDanmakuFocus != segment {
++            watchDanmakuFocus = segment
++            watchDanmakuSegments = watchDanmakuSegments.filter { abs($0.key - segment) <= 1 }
++            watchDanmakuRetryAfter = watchDanmakuRetryAfter.filter { abs($0.key - segment) <= 1 }
++            publishWatchDanmaku()
++        }
++        fetchWatchDanmakuSegment(segment)
++        let offset = time - Double(segment - 1) * 360
++        if segment > 1 && offset < 4.5 {
++            fetchWatchDanmakuSegment(segment - 1)
++        }
++        let duration = player.currentItem?.duration.seconds ?? .nan
++        if offset >= 330, !duration.isFinite || Double(segment) * 360 < duration {
++            fetchWatchDanmakuSegment(segment + 1)
++        }
++    }
++
++    private func publishWatchDanmaku() {
++        guard watchDanmakuFocus > 0 else { return }
++        let range = max(1, watchDanmakuFocus - 1)...(watchDanmakuFocus + 1)
++        var merged = [WatchDanmakuEntry]()
++        for index in range {
++            if let segment = watchDanmakuSegments[index] {
++                merged.append(contentsOf: segment)
++            } else if let fallback = watchDanmakuFallback {
++                let low = Double(index - 1) * 360
++                merged.append(contentsOf: fallback.filter { $0.time >= low && $0.time < low + 360 })
++            }
++        }
++        watchDanmakus = merged.sorted { $0.time < $1.time }
++    }
++
++    private func fetchWatchDanmakuSegment(_ index: Int) {
++        guard watchDanmakuSegments[index] == nil,
++              !watchDanmakuInFlight.contains(index),
++              watchDanmakuInFlight.count < 2,
++              (watchDanmakuRetryAfter[index] ?? .distantPast) <= Date() else { return }
++        let cid = videoCID
++        let generation = watchDanmakuRequestID
++        watchDanmakuInFlight.insert(index)
++        let headers: HTTPHeaders = [
++            "Referer": "https://www.bilibili.com/",
++            "Cookie": "SESSDATA=\(sessdata)"
++        ]
++        let url = "https://api.bilibili.com/x/v2/dm/web/seg.so?type=1&oid=\(cid)&segment_index=\(index)"
++        AF.request(url, headers: headers, requestModifier: { $0.timeoutInterval = 15 })
++            .validate()
++            .responseData(queue: DispatchQueue.global(qos: .userInitiated)) { response in
++                let entries = response.data.flatMap { data in
++                    response.error == nil ? WatchDanmakuProto.parse(data, segment: index) : nil
++                }
++                DispatchQueue.main.async {
++                    guard watchDanmakuRequestID == generation, videoCID == cid else { return }
++                    watchDanmakuInFlight.remove(index)
++                    guard abs(index - watchDanmakuFocus) <= 1 else { return }
++                    if let entries {
++                        watchDanmakuSegments[index] = entries
++                        watchDanmakuRetryAfter.removeValue(forKey: index)
++                        publishWatchDanmaku()
++                    } else {
++                        watchDanmakuRetryAfter[index] = Date().addingTimeInterval(30)
++                        fetchWatchDanmakuFallback()
++                    }
++                }
++            }
++    }
++
++    private func fetchWatchDanmakuFallback() {
++        guard watchDanmakuFallback == nil, !watchDanmakuFallbackInFlight,
++              watchDanmakuFallbackRetry <= Date() else { return }
++        watchDanmakuFallbackInFlight = true
++        let generation = watchDanmakuRequestID
++        let cid = videoCID
++        AF.request("https://api.bilibili.com/x/v1/dm/list.so?oid=\(cid)",
++                   requestModifier: { $0.timeoutInterval = 15 })
++            .validate()
++            .responseData(queue: DispatchQueue.global(qos: .userInitiated)) { response in
++                let entries = response.data.flatMap { data in
++                    response.error == nil ? WatchDanmakuXMLParser.parse(data) : nil
++                }
++                DispatchQueue.main.async {
++                    guard watchDanmakuRequestID == generation, videoCID == cid else { return }
++                    watchDanmakuFallbackInFlight = false
++                    if let entries {
++                        watchDanmakuFallback = entries
++                        publishWatchDanmaku()
++                    } else {
++                        watchDanmakuFallbackRetry = Date().addingTimeInterval(30)
++                    }
++                }
++            }
++    }
++    #endif
++
+     #if !os(watchOS)
+     func willBeginFullScreen(_ playerViewController: AVPlayerViewController, _ coordinator: UIViewControllerTransitionCoordinator) {
+         willBeginFullScreenPresentation = true
+@@ -552,6 +659,274 @@ struct VideoPlayerView: View {
+ }
+ 
+ #if os(watchOS)
++// Lightweight watch-only renderer. Times are seconds in AVPlayer's media timeline.
++private struct WatchDanmakuEntry: Sendable {
++    let time: Double
++    let lane: Int
++    let color: Int
++    let text: String
++}
++
++// Only compare competing comments in a small time bucket; a dense intro cannot
++// consume later playback's quota. Keep the original timestamps.
++private struct WatchDanmakuCandidate {
++    let time: Double
++    let color: Int
++    let text: String
++    let weight: Int
++    let liked: Bool
++    var normalized: String {
++        text.lowercased().filter { !$0.isWhitespace && !$0.isPunctuation }
++    }
++}
++
++private enum WatchDanmakuSelection {
++    static let slotSeconds = 1.5
++    static let travelSeconds = 4.5
++
++    static func select(_ candidates: [WatchDanmakuCandidate]) -> [WatchDanmakuEntry] {
++        let valid = candidates.filter {
++            $0.time.isFinite && $0.time >= 0 && $0.time < 604800
++                && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
++        }
++        let slots = Dictionary(grouping: valid) { Int($0.time / slotSeconds) }
++        var recentText = [String: Double]()
++        var result = [WatchDanmakuEntry]()
++        for key in slots.keys.sorted() {
++            let cutoff = Double(key) * slotSeconds - 8
++            recentText = recentText.filter { $0.value >= cutoff }
++            let ranked = (slots[key] ?? []).sorted { a, b in
++                if a.liked != b.liked { return a.liked }
++                if a.weight != b.weight { return a.weight > b.weight }
++                let aLength = min(12, a.normalized.count)
++                let bLength = min(12, b.normalized.count)
++                if aLength != bLength { return aLength > bLength }
++                return a.time < b.time
++            }
++            guard let best = ranked.first(where: {
++                !$0.normalized.isEmpty && recentText[$0.normalized] == nil
++            }) else { continue }
++            recentText[best.normalized] = best.time
++            result.append(WatchDanmakuEntry(
++                time: best.time, lane: key % 4, color: best.color, text: best.text
++            ))
++        }
++        return result
++    }
++}
++
++// Minimal bounded protobuf wire decoder: DmSegMobileReply.elems (field 1).
++// DanmakuElem fields: progress=2, mode=3, color=5, content=7, weight=9,
++// pool=11, attr=13. See the public bilibili-API-collect proto mirror.
++private enum WatchDanmakuProto {
++    private enum DecodeError: Error { case malformed }
++    private struct Reader {
++        let bytes: [UInt8]
++        var index: Int = 0
++        let end: Int
++        init(_ data: Data) {
++            bytes = Array(data)
++            end = bytes.count
++        }
++        private init(bytes: [UInt8], index: Int, end: Int) {
++            self.bytes = bytes
++            self.index = index
++            self.end = end
++        }
++        var finished: Bool { index == end }
++
++        mutating func varint() throws -> UInt64 {
++            var value: UInt64 = 0
++            for n in 0..<10 {
++                guard index < end else { throw DecodeError.malformed }
++                let byte = bytes[index]
++                index += 1
++                if n == 9 && byte > 1 { throw DecodeError.malformed }
++                value |= UInt64(byte & 127) << (n * 7)
++                if byte & 128 == 0 { return value }
++            }
++            throw DecodeError.malformed
++        }
++        mutating func field() throws -> (UInt64, UInt64) {
++            let tag = try varint()
++            guard tag >> 3 > 0 else { throw DecodeError.malformed }
++            return (tag >> 3, tag & 7)
++        }
++        mutating func message() throws -> Reader {
++            let size = try varint()
++            guard let count = Int(exactly: size), count <= end - index else {
++                throw DecodeError.malformed
++            }
++            let start = index
++            index += count
++            return Reader(bytes: bytes, index: start, end: index)
++        }
++        mutating func skip(_ type: UInt64) throws {
++            switch type {
++            case 0: _ = try varint()
++            case 1: guard end - index >= 8 else { throw DecodeError.malformed }; index += 8
++            case 2: _ = try message()
++            case 5: guard end - index >= 4 else { throw DecodeError.malformed }; index += 4
++            default: throw DecodeError.malformed
++            }
++        }
++        mutating func readText() throws -> String {
++            let value = try message()
++            guard value.end - value.index <= 4096 else { return "" }
++            return String(decoding: value.bytes[value.index..<value.end], as: UTF8.self)
++        }
++    }
++
++    static func parse(_ data: Data, segment: Int) -> [WatchDanmakuEntry]? {
++        guard data.count <= 8_000_000 else { return nil }
++        do {
++            var reader = Reader(data)
++            var candidates = [WatchDanmakuCandidate]()
++            let start = Double(segment - 1) * 360
++            var state: UInt64 = 0
++            while !reader.finished {
++                let (field, wire) = try reader.field()
++                if field == 1 && wire == 2 {
++                    var elem = try reader.message()
++                    if let candidate = try parseElement(&elem),
++                       candidate.time >= start, candidate.time < start + 360 {
++                        candidates.append(candidate)
++                    }
++                } else if field == 2 && wire == 0 {
++                    state = try reader.varint()
++                } else {
++                    try reader.skip(wire)
++                }
++            }
++            return state == 1 ? [] : WatchDanmakuSelection.select(candidates)
++        } catch {
++            return nil
++        }
++    }
++
++    private static func parseElement(_ reader: inout Reader) throws -> WatchDanmakuCandidate? {
++        var progress: UInt64 = 0
++        var mode: UInt64 = 0
++        var color: UInt64 = 0xFFFFFF
++        var text = ""
++        var weight: UInt64 = 0
++        var pool: UInt64 = 0
++        var attr: UInt64 = 0
++        while !reader.finished {
++            let (field, wire) = try reader.field()
++            switch (field, wire) {
++            case (2, 0): progress = try reader.varint()
++            case (3, 0): mode = try reader.varint()
++            case (5, 0): color = try reader.varint()
++            case (7, 2): text = try reader.readText()
++            case (9, 0): weight = try reader.varint()
++            case (11, 0): pool = try reader.varint()
++            case (13, 0): attr = try reader.varint()
++            default: try reader.skip(wire)
++            }
++        }
++        guard (1...3).contains(mode), pool == 0, color <= 0xFFFFFF,
++              progress < 604_800_000, !text.isEmpty else { return nil }
++        return WatchDanmakuCandidate(
++            time: Double(progress) / 1000, color: Int(color), text: String(text.prefix(200)),
++            weight: Int(min(weight, 10)), liked: attr & 4 != 0
++        )
++    }
++}
++
++private final class WatchDanmakuXMLParser: NSObject, XMLParserDelegate {
++    private var rawEntries = [WatchDanmakuCandidate]()
++    private var pending: (time: Double, color: Int)?
++    private var text = ""
++
++    static func parse(_ data: Data) -> [WatchDanmakuEntry]? {
++        guard data.count <= 8_000_000 else { return nil }
++        let delegate = WatchDanmakuXMLParser()
++        let parser = XMLParser(data: data)
++        parser.shouldResolveExternalEntities = false
++        parser.delegate = delegate
++        guard parser.parse() else { return nil }
++        return WatchDanmakuSelection.select(delegate.rawEntries)
++    }
++
++    func parser(_ parser: XMLParser, didStartElement elementName: String,
++                namespaceURI: String?, qualifiedName qName: String?,
++                attributes attributeDict: [String: String]) {
++        guard elementName == "d" else { return }
++        pending = nil
++        text = ""
++        guard let parameters = attributeDict["p"] else { return }
++        let fields = parameters.split(separator: ",", omittingEmptySubsequences: false)
++        guard fields.count >= 6, let time = Double(fields[0]), time.isFinite, time >= 0,
++              let mode = Int(fields[1]), (1...3).contains(mode),
++              let color = Int(fields[3]), (0...0xFFFFFF).contains(color),
++              fields[5] == "0" else { return }
++        pending = (time, color)
++    }
++
++    func parser(_ parser: XMLParser, foundCharacters string: String) {
++        if pending != nil && text.count < 200 { text += String(string.prefix(200 - text.count)) }
++    }
++
++    func parser(_ parser: XMLParser, didEndElement elementName: String,
++                namespaceURI: String?, qualifiedName qName: String?) {
++        guard elementName == "d" else { return }
++        if let pending, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
++            rawEntries.append(WatchDanmakuCandidate(time: pending.time, color: pending.color, text: text, weight: 0, liked: false))
++        }
++        pending = nil
++        text = ""
++    }
++}
++
++private struct WatchDanmakuCanvas: View {
++    let entries: [WatchDanmakuEntry]
++    let player: AVPlayer
++    let observedTime: Double
++    let isPlaying: Bool
++    private let duration = WatchDanmakuSelection.travelSeconds
++
++    var body: some View {
++        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isPlaying)) { _ in
++            Canvas { context, size in
++                let time = isPlaying ? player.currentTime().seconds : observedTime
++                guard time.isFinite, size.width > 0, size.height > 0 else { return }
++                // Binary search O(log n), render only the current 4.5-second window.
++                var index = lowerBound(time - duration)
++                let laneHeight = min(15.0, size.height / 4.0)
++                while index < entries.count {
++                    let entry = entries[index]
++                    if entry.time > time { break }
++                    let progress = (time - entry.time) / duration
++                    if progress >= 0 && progress < 1 {
++                        let resolved = context.resolve(
++                            Text(entry.text)
++                                .font(.system(size: 12, weight: .medium))
++                                .foregroundColor(Color(hex: entry.color))
++                        )
++                        let width = resolved.measure(in: CGSize(width: 2000, height: 20)).width
++                        let x = size.width - CGFloat(progress) * (size.width + width)
++                        let y = laneHeight * (CGFloat(entry.lane) + 0.5)
++                        context.draw(resolved, at: CGPoint(x: x, y: y), anchor: .leading)
++                    }
++                    index += 1
++                }
++            }
++            .clipped()
++        }
++    }
++
++    private func lowerBound(_ time: Double) -> Int {
++        var low = 0
++        var high = entries.count
++        while low < high {
++            let middle = low + (high - low) / 2
++            if entries[middle].time < time { low = middle + 1 } else { high = middle }
++        }
++        return low
++    }
++}
++
+ extension View {
+     @ViewBuilder
+     func touchZoomable() -> some View {

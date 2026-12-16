@@ -1,0 +1,32 @@
+name: Build MeowBili watch test IPA
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Darock-Studio/Darock-Bili
+          ref: 6fe026c9ed3cfae3c8f222a8837e05a58205592e
+          path: upstream
+          persist-credentials: false
+      - name: Apply local patch
+        run: |
+          cd upstream
+          git apply --check ../meowbili-watch.patch
+          git apply ../meowbili-watch.patch
+      - name: Test selection and protobuf fixtures
+        run: bash test-selection.sh upstream
+      - name: Build unsigned IPA
+        run: |
+          xcodebuild -version
+          bash build-unsigned.sh upstream "$GITHUB_WORKSPACE/MeowBili-Watch-Unsigned.ipa"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MeowBili-Watch-Unsigned
+          path: MeowBili-Watch-Unsigned.ipa
+          if-no-files-found: error
