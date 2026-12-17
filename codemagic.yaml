@@ -1,0 +1,44 @@
+workflows:
+  meowbili-watch-unsigned:
+    name: MeowBili Watch - unsigned test IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 45
+    environment:
+      xcode: latest
+    scripts:
+      - name: Check Xcode and device SDKs
+        script: |
+          set -euo pipefail
+          xcodebuild -version
+          xcodebuild -showsdks
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk watchos --show-sdk-version
+      - name: Fetch pinned upstream source
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          git init upstream
+          git -C upstream remote add origin https://github.com/Darock-Studio/Darock-Bili.git
+          git -C upstream fetch --depth=1 origin 6fe026c9ed3cfae3c8f222a8837e05a58205592e
+          git -C upstream checkout --detach FETCH_HEAD
+          git -C upstream submodule update --init --recursive
+      - name: Apply optimization patch
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR/upstream"
+          git apply --check ../meowbili-watch.patch
+          git apply ../meowbili-watch.patch
+      - name: Test danmaku selection and protobuf fixtures
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          bash test-selection.sh upstream
+      - name: Compile iOS and embedded watchOS app
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          mkdir -p output
+          bash build-unsigned.sh upstream "$CM_BUILD_DIR/output/MeowBili-Watch-Unsigned.ipa" 2>&1 | tee output/xcodebuild.log
+    artifacts:
+      - output/*.ipa
+      - output/*.log
